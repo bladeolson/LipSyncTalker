@@ -1,0 +1,449 @@
+import SwiftUI
+import SceneKit
+
+enum AppMode: String, CaseIterable {
+    case single = "Single"
+    case conversation = "Conversation"
+    case chatShow = "Chat Show"
+}
+
+struct ContentView: View {
+    @StateObject private var ollamaClient = OllamaClient()
+    @StateObject private var audioTracker = AudioAmplitudeTracker()
+    @StateObject private var blendShapeAdapter = BlendShapeAdapter()
+    @StateObject private var talkController: TalkController
+    @StateObject private var convoController: ConversationController
+    
+    @State private var host = "Kokoro.local"
+    @State private var port = "11434"
+    @State private var model = "llama3.1:8b"
+    @State private var promptText = ""
+    @State private var connectionStatus = "Not tested"
+    @State private var modelLoaded = false
+    @State private var selectedHead = "head"
+    @State private var availableHeads: [String] = ["head"]
+    @State private var appMode: AppMode = .single
+    
+    init() {
+        let client = OllamaClient()
+        let tracker = AudioAmplitudeTracker()
+        let adapter = BlendShapeAdapter()
+        _ollamaClient = StateObject(wrappedValue: client)
+        _audioTracker = StateObject(wrappedValue: tracker)
+        _blendShapeAdapter = StateObject(wrappedValue: adapter)
+        _talkController = StateObject(wrappedValue: TalkController(ollamaClient: client, audioTracker: tracker, blendShapeAdapter: adapter))
+        _convoController = StateObject(wrappedValue: ConversationController(ollamaClient: client, audioTracker: tracker))
+    }
+    
+    private var participantCount: Int {
+        switch appMode {
+        case .single: return 1
+        case .conversation: return 2
+        case .chatShow: return 4
+        }
+    }
+    
+    var body: some View {
+        HStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("LipSync Talker")
+                        .font(.title)
+                        .fontWeight(.bold)
+                    
+                    Picker("Mode", selection: $appMode) {
+                        ForEach(AppMode.allCases, id: \.self) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    
+                    Divider()
+                    
+                    ollamaSettingsSection
+                    
+                    switch appMode {
+                    case .single:
+                        singleModeControls
+                    case .conversation:
+                        multiModeControls(count: 2)
+                    case .chatShow:
+                        multiModeControls(count: 4)
+                    }
+                    
+                    Spacer()
+                }
+                .padding()
+            }
+            .frame(width: 420)
+            .background(Color(NSColor.controlBackgroundColor))
+            
+            Divider()
+            
+            switch appMode {
+            case .single:
+                SceneKitView(modelLoaded: $modelLoaded, blendShapeAdapter: blendShapeAdapter, modelName: selectedHead)
+                    .id(selectedHead)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .conversation:
+                headsRow(indices: [0, 1])
+            case .chatShow:
+                headsGrid
+            }
+        }
+        .frame(minWidth: 1100, minHeight: 650)
+        .onAppear {
+            discoverHeadModels()
+        }
+    }
+    
+    // MARK: - Ollama Settings
+    
+    private var ollamaSettingsSection: some View {
+        GroupBox("Ollama Settings") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Host:")
+                    TextField("Host", text: $host)
+                        .textFieldStyle(.roundedBorder)
+                }
+                HStack {
+                    Text("Port:")
+                    TextField("Port", text: $port)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 100)
+                }
+                HStack {
+                    Text("Model:")
+                    TextField("Model", text: $model)
+                        .textFieldStyle(.roundedBorder)
+                }
+                HStack {
+                    Button("Test Connection") {
+                        Task { await testConnection() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    
+                    Text(connectionStatus)
+                        .font(.caption)
+                        .foregroundColor(connectionStatus == "Connected" ? .green : .secondary)
+                }
+            }
+        }
+    }
+    
+    // MARK: - Single Mode
+    
+    private var singleModeControls: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            GroupBox("Head Model") {
+                Picker("Model:", selection: $selectedHead) {
+                    ForEach(availableHeads, id: \.self) { Text($0).tag($0) }
+                }
+                .onChange(of: selectedHead) { modelLoaded = false }
+            }
+            
+            GroupBox("Voice") {
+                Picker("Voice:", selection: $talkController.selectedVoice) {
+                    ForEach(talkController.availableVoices, id: \.self) { Text($0).tag($0) }
+                }
+            }
+            
+            GroupBox("Input") {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextEditor(text: $promptText)
+                        .frame(height: 80)
+                        .border(Color.gray.opacity(0.3))
+                    HStack {
+                        Button("Send to Ollama") {
+                            Task {
+                                ollamaClient.updateSettings(host: host, port: Int(port) ?? 11434)
+                                await talkController.speakWithOllama(prompt: promptText, model: model)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(talkController.isSpeaking || !modelLoaded)
+                        
+                        Button("Talk (local text)") {
+                            Task { await talkController.speakLocalText(promptText) }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(talkController.isSpeaking || !modelLoaded)
+                    }
+                }
+            }
+            
+            GroupBox("Response") {
+                ScrollView {
+                    Text(talkController.lastResponse.isEmpty ? "No response yet" : talkController.lastResponse)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(6)
+                }
+                .frame(height: 80)
+                .background(Color.gray.opacity(0.1))
+                .cornerRadius(4)
+            }
+            
+            GroupBox("Status") {
+                VStack(alignment: .leading, spacing: 4) {
+                    StatusRow(label: "Model loaded:", value: modelLoaded ? "Yes" : "No")
+                    StatusRow(label: "Blend shapes:", value: "\(blendShapeAdapter.blendShapeCount)")
+                    if let ms = blendShapeAdapter.selectedMouthShapeName {
+                        StatusRow(label: "Mouth shape:", value: ms)
+                    }
+                    StatusRow(label: "Speaking:", value: talkController.isSpeaking ? "Yes" : "No")
+                }
+                .font(.caption)
+            }
+        }
+    }
+    
+    // MARK: - Multi-participant Mode (Conversation + Chat Show)
+    
+    private func multiModeControls(count: Int) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(0..<count, id: \.self) { i in
+                personaConfig(index: i)
+            }
+            
+            topicAndControls(count: count)
+            conversationLogView(count: count)
+        }
+    }
+    
+    private func personaConfig(index: Int) -> some View {
+        let persona = convoController.personas[index]
+        let colors: [Color] = [.blue, .green, .orange, .purple]
+        let color = colors[index % colors.count]
+        
+        return GroupBox("Persona \(index + 1) — \(persona.name)") {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Name:")
+                        .frame(width: 44, alignment: .leading)
+                    TextField("Name", text: Binding(
+                        get: { persona.name },
+                        set: { persona.name = $0 }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                }
+                HStack {
+                    Text("Head:")
+                        .frame(width: 44, alignment: .leading)
+                    Picker("", selection: Binding(
+                        get: { persona.headModel },
+                        set: { persona.headModel = $0 }
+                    )) {
+                        ForEach(availableHeads, id: \.self) { Text($0).tag($0) }
+                    }
+                    .labelsHidden()
+                }
+                HStack {
+                    Text("Voice:")
+                        .frame(width: 44, alignment: .leading)
+                    Picker("", selection: Binding(
+                        get: { persona.voice },
+                        set: { persona.voice = $0 }
+                    )) {
+                        ForEach(convoController.availableVoices, id: \.self) { Text($0).tag($0) }
+                    }
+                    .labelsHidden()
+                }
+                TextEditor(text: Binding(
+                    get: { persona.systemPrompt },
+                    set: { persona.systemPrompt = $0 }
+                ))
+                .frame(height: 36)
+                .border(color.opacity(0.4))
+                .font(.caption)
+                
+                // Diagnostic: blend shape status
+                HStack(spacing: 4) {
+                    let count = persona.adapter.blendShapeCount
+                    let mouth = persona.adapter.selectedMouthShapeName
+                    if count > 0 {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundColor(.green)
+                        Text("\(count) shapes, mouth: \(mouth ?? "none")")
+                    } else if persona.headLoaded {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundColor(.red)
+                        Text("No blend shapes found")
+                    } else {
+                        Image(systemName: "circle.dashed")
+                            .foregroundColor(.gray)
+                        Text("Loading...")
+                    }
+                }
+                .font(.caption2)
+            }
+        }
+    }
+    
+    private func topicAndControls(count: Int) -> some View {
+        GroupBox("Topic") {
+            VStack(alignment: .leading, spacing: 8) {
+                TextEditor(text: $promptText)
+                    .frame(height: 50)
+                    .border(Color.gray.opacity(0.3))
+                
+                HStack {
+                    if convoController.isConversing {
+                        Button("Stop") {
+                            convoController.stopConversation()
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.red)
+                    } else {
+                        Button(count == 2 ? "Start Conversation" : "Start Chat Show") {
+                            ollamaClient.updateSettings(host: host, port: Int(port) ?? 11434)
+                            convoController.startConversation(topic: promptText, ollamaModel: model, participantCount: count)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(promptText.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                    
+                    if !convoController.currentSpeaker.isEmpty {
+                        Text("\(convoController.currentSpeaker) is speaking...")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+        }
+    }
+    
+    private func conversationLogView(count: Int) -> some View {
+        let colors: [Color] = [.blue, .green, .orange, .purple]
+        
+        return GroupBox(count == 2 ? "Conversation" : "Chat Show Log") {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        ForEach(convoController.conversationLog) { line in
+                            HStack(alignment: .top, spacing: 6) {
+                                let idx = convoController.personas.prefix(count).firstIndex { $0.name == line.speaker } ?? 0
+                                Text("\(line.speaker):")
+                                    .fontWeight(.semibold)
+                                    .foregroundColor(colors[idx % colors.count])
+                                    .frame(width: 60, alignment: .trailing)
+                                Text(line.text)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .font(.caption)
+                            .id(line.id)
+                        }
+                    }
+                    .padding(6)
+                }
+                .frame(height: 120)
+                .background(Color.gray.opacity(0.1))
+                .cornerRadius(4)
+                .onChange(of: convoController.conversationLog.count) {
+                    if let last = convoController.conversationLog.last {
+                        withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                    }
+                }
+            }
+        }
+    }
+    
+    // MARK: - Head Views
+    
+    private func headCell(index: Int) -> some View {
+        let persona = convoController.personas[index]
+        let colors: [Color] = [.blue, .green, .orange, .purple]
+        let color = colors[index % colors.count]
+        let isSpeaking = convoController.currentSpeaker == persona.name
+        
+        return VStack(spacing: 0) {
+            Text(persona.name)
+                .font(.caption)
+                .fontWeight(.bold)
+                .foregroundColor(isSpeaking ? color : .secondary)
+                .padding(.top, 4)
+            SceneKitView(
+                modelLoaded: Binding(
+                    get: { persona.headLoaded },
+                    set: { persona.headLoaded = $0 }
+                ),
+                blendShapeAdapter: persona.adapter,
+                modelName: persona.headModel
+            )
+            .id("p\(index)-\(persona.headModel)")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(
+            RoundedRectangle(cornerRadius: 4)
+                .stroke(isSpeaking ? color : Color.clear, lineWidth: 2)
+        )
+    }
+    
+    private func headsRow(indices: [Int]) -> some View {
+        HStack(spacing: 2) {
+            ForEach(indices, id: \.self) { i in
+                headCell(index: i)
+            }
+        }
+    }
+    
+    private var headsGrid: some View {
+        VStack(spacing: 2) {
+            headsRow(indices: [0, 1])
+            headsRow(indices: [2, 3])
+        }
+    }
+    
+    // MARK: - Helpers
+    
+    private func discoverHeadModels() {
+        guard let resourcePath = Bundle.main.resourcePath else { return }
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(atPath: resourcePath) else { return }
+        
+        let glbFiles = files
+            .filter { $0.hasSuffix(".glb") }
+            .map { String($0.dropLast(4)) }
+            .sorted()
+        
+        if !glbFiles.isEmpty {
+            availableHeads = glbFiles
+            if !glbFiles.contains(selectedHead) {
+                selectedHead = glbFiles[0]
+            }
+        }
+    }
+    
+    private func testConnection() async {
+        ollamaClient.updateSettings(host: host, port: Int(port) ?? 11434)
+        let result = await ollamaClient.testConnection()
+        switch result {
+        case .success:
+            connectionStatus = "Connected"
+        case .failure(let error):
+            connectionStatus = (error as NSError).code == 405
+                ? "Wrong method for endpoint"
+                : "Error: \(error.localizedDescription)"
+        }
+    }
+}
+
+struct StatusRow: View {
+    let label: String
+    let value: String
+    var isError: Bool = false
+    
+    var body: some View {
+        HStack {
+            Text(label)
+                .foregroundColor(.secondary)
+            Spacer()
+            Text(value)
+                .foregroundColor(isError ? .red : .primary)
+        }
+    }
+}
+
+#Preview {
+    ContentView()
+}
