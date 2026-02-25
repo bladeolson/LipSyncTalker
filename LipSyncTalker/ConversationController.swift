@@ -38,6 +38,7 @@ class ConversationController: ObservableObject {
     
     private var animationTimer: Timer?
     private var activeAdapter: BlendShapeAdapter?
+    private var activeParticipantCount: Int = 0
     
     @Published var isConversing: Bool = false
     @Published var conversationLog: [ConversationLine] = []
@@ -45,10 +46,10 @@ class ConversationController: ObservableObject {
     @Published var availableVoices: [String] = ["Samantha"]
     
     let personas: [Persona] = [
-        Persona(id: 0, name: "Alex", systemPrompt: "You are Alex, a curious and enthusiastic person. Keep responses to 2-3 sentences.", voice: "Samantha", headModel: "head"),
-        Persona(id: 1, name: "Jordan", systemPrompt: "You are Jordan, a thoughtful and analytical person. Keep responses to 2-3 sentences.", voice: "Daniel", headModel: "head2"),
-        Persona(id: 2, name: "Sam", systemPrompt: "You are Sam, a witty comedian who loves making jokes. Keep responses to 2-3 sentences.", voice: "Fred", headModel: "head"),
-        Persona(id: 3, name: "Morgan", systemPrompt: "You are Morgan, a wise and calm philosopher. Keep responses to 2-3 sentences.", voice: "Karen", headModel: "head2"),
+        Persona(id: 0, name: "Joan", systemPrompt: "You are Joan, a curious and enthusiastic person. Keep responses to 2-3 sentences.", voice: "Samantha", headModel: "head2"),
+        Persona(id: 1, name: "Kama", systemPrompt: "You are Kama, a thoughtful and analytical person. Keep responses to 2-3 sentences.", voice: "Daniel", headModel: "Kama"),
+        Persona(id: 2, name: "Head", systemPrompt: "You are Head, a witty comedian who loves making jokes. Keep responses to 2-3 sentences.", voice: "Fred", headModel: "head"),
+        Persona(id: 3, name: "McGawski", systemPrompt: "You are McGawski, a wise and calm philosopher. Keep responses to 2-3 sentences.", voice: "Karen", headModel: "head3"),
     ]
     
     init(ollamaClient: OllamaClient, audioTracker: AudioAmplitudeTracker) {
@@ -67,6 +68,7 @@ class ConversationController: ObservableObject {
         guard !isConversing else { return }
         
         let count = min(participantCount, personas.count)
+        activeParticipantCount = count
         
         isConversing = true
         conversationLog = []
@@ -88,6 +90,9 @@ class ConversationController: ObservableObject {
         Task { @MainActor in
             stopAnimation()
             currentSpeaker = ""
+            for i in 0..<activeParticipantCount {
+                personas[i].adapter.resetGaze()
+            }
         }
     }
     
@@ -99,7 +104,10 @@ class ConversationController: ObservableObject {
             let name = await MainActor.run { persona.name }
             let voice = await MainActor.run { persona.voice }
             
-            await MainActor.run { currentSpeaker = name }
+            await MainActor.run {
+                currentSpeaker = name
+                updateGazeForSpeaker(speakerIndex: turnIndex, participantCount: count)
+            }
             
             let result = await ollamaClient.chat(model: ollamaModel, messages: persona.history)
             
@@ -159,6 +167,47 @@ class ConversationController: ObservableObject {
         } catch {
             print("❌ Conversation speech error: \(error.localizedDescription)")
         }
+    }
+    
+    @MainActor
+    private func updateGazeForSpeaker(speakerIndex: Int, participantCount: Int) {
+        for i in 0..<participantCount {
+            if i == speakerIndex {
+                personas[i].adapter.resetGaze()
+            } else {
+                let (h, v) = Self.gazeDirection(from: i, to: speakerIndex, participantCount: participantCount)
+                personas[i].adapter.setGazeDirection(horizontal: h, vertical: v)
+            }
+        }
+    }
+    
+    private static func gazeDirection(from listener: Int, to speaker: Int, participantCount: Int) -> (horizontal: Float, vertical: Float) {
+        let listenerCol: Float
+        let listenerRow: Float
+        let speakerCol: Float
+        let speakerRow: Float
+        
+        if participantCount <= 2 {
+            listenerCol = Float(listener)
+            listenerRow = 0
+            speakerCol = Float(speaker)
+            speakerRow = 0
+        } else {
+            listenerCol = Float(listener % 2)
+            listenerRow = Float(listener / 2)
+            speakerCol = Float(speaker % 2)
+            speakerRow = Float(speaker / 2)
+        }
+        
+        let dx = speakerCol - listenerCol
+        let dy = speakerRow - listenerRow
+        let len = sqrt(dx * dx + dy * dy)
+        guard len > 0 else { return (0, 0) }
+        
+        let horizontal = (dx / len) * 0.9
+        let vertical = (-dy / len) * 0.85
+        
+        return (horizontal, vertical)
     }
     
     @MainActor

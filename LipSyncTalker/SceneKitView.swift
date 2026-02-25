@@ -54,7 +54,17 @@ struct SceneKitView: NSViewRepresentable {
         
         print("📦 SceneKit scene created from GLB")
         
-        removeAllAnimations(from: scene.rootNode)
+        let isFullBody = hasBodySkeleton(in: scene.rootNode)
+        let glTFAnimations = sceneSource.animations
+        
+        if !isFullBody {
+            removeAllAnimations(from: scene.rootNode)
+        }
+        
+        if !glTFAnimations.isEmpty {
+            print("🎬 GLB contains \(glTFAnimations.count) animation(s): \(glTFAnimations.map { $0.name })")
+        }
+        
         printHierarchy(node: scene.rootNode, indent: "")
         
         var morpherFound = false
@@ -81,8 +91,25 @@ struct SceneKitView: NSViewRepresentable {
         }
         
         addLighting(to: scene)
+        frameCameraOnHead(in: scene, sceneView: sceneView)
         
         sceneView.scene = scene
+        
+        if isFullBody && !glTFAnimations.isEmpty {
+            let anim = glTFAnimations[0]
+            let player = anim.animationPlayer
+            print("🦴 Applying animation '\(anim.name)' (duration: \(player.animation.duration)s) as pose")
+            player.animation.usesSceneTimeBase = true
+            scene.rootNode.addAnimationPlayer(player, forKey: "Pose")
+            player.play()
+            sceneView.sceneTime = 0
+            SCNTransaction.flush()
+            
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                self.bakePoseAndRemoveAnimation(in: scene, sceneView: sceneView)
+            }
+        }
+        
         modelLoaded = true
         
         print("✅ Scene assigned with GLB model")
@@ -121,6 +148,85 @@ struct SceneKitView: NSViewRepresentable {
         frontLight.light!.castsShadow = false
         frontLight.eulerAngles = SCNVector3(x: -0.1, y: 0, z: 0)
         scene.rootNode.addChildNode(frontLight)
+    }
+    
+    private func frameCameraOnHead(in scene: SCNScene, sceneView: SCNView) {
+        guard hasBodySkeleton(in: scene.rootNode) else {
+            print("📸 Head-only model, using default camera")
+            return
+        }
+        
+        guard let headBone = findNamedHeadNode(in: scene.rootNode) else {
+            print("📸 Full-body but no head bone found, using default camera")
+            return
+        }
+        
+        let headCenter = headBone.worldPosition
+        let headBoneY = abs(headCenter.y)
+        guard headBoneY > 0.001 else { return }
+        
+        // Head bone is at ~90% of body height; head is ~1/7 of body height
+        let estimatedBodyHeight = headBoneY * 1.1
+        let headSize = estimatedBodyHeight * 0.15
+        
+        print("📸 Head bone: \"\(headBone.name ?? "?")\" at y=\(headCenter.y), estBodyH=\(estimatedBodyHeight), headSize=\(headSize)")
+        
+        let fov: CGFloat = 30
+        let halfFovRad = (fov / 2) * .pi / 180
+        let distance = headSize / (2 * tan(halfFovRad)) * 1.3
+        
+        let cameraNode = SCNNode()
+        cameraNode.camera = SCNCamera()
+        cameraNode.camera?.fieldOfView = fov
+        cameraNode.camera?.zNear = 0.01
+        cameraNode.camera?.zFar = 200
+        cameraNode.position = SCNVector3(
+            headCenter.x,
+            headCenter.y + headSize * 0.15,
+            headCenter.z + distance
+        )
+        
+        scene.rootNode.addChildNode(cameraNode)
+        sceneView.pointOfView = cameraNode
+        
+        print("📸 Full-body: camera distance=\(distance)")
+    }
+    
+    private func bakePoseAndRemoveAnimation(in scene: SCNScene, sceneView: SCNView) {
+        bakeTransforms(in: scene.rootNode)
+        scene.rootNode.removeAnimation(forKey: "Pose")
+        sceneView.sceneTime = 0
+        print("🦴 Pose baked into node transforms — animation removed (morphers now free)")
+    }
+    
+    private func bakeTransforms(in node: SCNNode) {
+        node.transform = node.presentation.transform
+        for child in node.childNodes {
+            bakeTransforms(in: child)
+        }
+    }
+    
+    private func hasBodySkeleton(in node: SCNNode) -> Bool {
+        let name = (node.name ?? "").lowercased()
+        if name.contains("spine") || name.contains("hip") || name.contains("pelvis")
+            || name.contains("thigh") || name.contains("clavicle") || name.contains("boneroot") {
+            return true
+        }
+        for child in node.childNodes {
+            if hasBodySkeleton(in: child) { return true }
+        }
+        return false
+    }
+    
+    private func findNamedHeadNode(in node: SCNNode) -> SCNNode? {
+        let name = (node.name ?? "").lowercased()
+        if name.contains("head") && !name.contains("blend") && !name.contains("shape") {
+            return node
+        }
+        for child in node.childNodes {
+            if let found = findNamedHeadNode(in: child) { return found }
+        }
+        return nil
     }
     
     private func findMorphers(in node: SCNNode, handler: (SCNNode, SCNMorpher) -> Void) {
