@@ -1,11 +1,15 @@
 import SwiftUI
 import SceneKit
 import GLTFKit2
+import CoreImage
+import CoreImage.CIFilterBuiltins
 
 struct SceneKitView: NSViewRepresentable {
     @Binding var modelLoaded: Bool
     let blendShapeAdapter: BlendShapeAdapter
     let modelName: String
+    var backgroundIndex: Int = -1
+    var backgroundImage: NSImage? = nil
     
     func makeNSView(context: Context) -> SCNView {
         let sceneView = SCNView()
@@ -18,7 +22,11 @@ struct SceneKitView: NSViewRepresentable {
         return sceneView
     }
     
-    func updateNSView(_ nsView: SCNView, context: Context) {}
+    func updateNSView(_ nsView: SCNView, context: Context) {
+        if let image = backgroundImage, let scene = nsView.scene {
+            scene.background.contents = image
+        }
+    }
     
     private func loadGLBModel(named name: String, into sceneView: SCNView) {
         guard let url = Bundle.main.url(forResource: name, withExtension: "glb") else {
@@ -92,6 +100,10 @@ struct SceneKitView: NSViewRepresentable {
         
         addLighting(to: scene)
         frameCameraOnHead(in: scene, sceneView: sceneView)
+        
+        if backgroundIndex >= 0, let bg = Self.generateStudioBackground(index: backgroundIndex) {
+            scene.background.contents = bg
+        }
         
         sceneView.scene = scene
         
@@ -275,5 +287,104 @@ struct SceneKitView: NSViewRepresentable {
         for child in node.childNodes {
             inspectGeometry(in: child)
         }
+    }
+    
+    // MARK: - Studio Background Generator
+    
+    private struct StudioTheme {
+        let base: CIColor
+        let mid: CIColor
+        let accent: CIColor
+        let highlight: CIColor
+    }
+    
+    private static let studioThemes: [StudioTheme] = [
+        StudioTheme(
+            base: CIColor(red: 0.02, green: 0.01, blue: 0.10),
+            mid: CIColor(red: 0.07, green: 0.05, blue: 0.22),
+            accent: CIColor(red: 0.18, green: 0.10, blue: 0.45),
+            highlight: CIColor(red: 0.35, green: 0.20, blue: 0.70)
+        ),
+        StudioTheme(
+            base: CIColor(red: 0.10, green: 0.05, blue: 0.01),
+            mid: CIColor(red: 0.22, green: 0.10, blue: 0.03),
+            accent: CIColor(red: 0.40, green: 0.22, blue: 0.06),
+            highlight: CIColor(red: 0.65, green: 0.40, blue: 0.12)
+        ),
+        StudioTheme(
+            base: CIColor(red: 0.01, green: 0.07, blue: 0.09),
+            mid: CIColor(red: 0.03, green: 0.16, blue: 0.18),
+            accent: CIColor(red: 0.06, green: 0.32, blue: 0.30),
+            highlight: CIColor(red: 0.15, green: 0.55, blue: 0.45)
+        ),
+        StudioTheme(
+            base: CIColor(red: 0.09, green: 0.01, blue: 0.06),
+            mid: CIColor(red: 0.20, green: 0.04, blue: 0.14),
+            accent: CIColor(red: 0.38, green: 0.08, blue: 0.25),
+            highlight: CIColor(red: 0.60, green: 0.18, blue: 0.40)
+        ),
+    ]
+    
+    static func generateStudioBackground(index: Int, size: CGSize = CGSize(width: 1024, height: 1024)) -> NSImage? {
+        let theme = studioThemes[index % studioThemes.count]
+        let context = CIContext()
+        let transparent = CIColor(red: 0, green: 0, blue: 0, alpha: 0)
+        
+        guard let baseGrad = radialGradient(
+            center: CIVector(x: size.width * 0.5, y: size.height * 0.55),
+            innerRadius: size.width * 0.05,
+            outerRadius: size.width * 0.85,
+            innerColor: theme.mid,
+            outerColor: theme.base
+        ) else { return nil }
+        
+        var composite = baseGrad
+        
+        let spotDefs: [(cx: CGFloat, cy: CGFloat, r: CGFloat, color: CIColor)] = [
+            (0.30, 0.70, 0.28, theme.accent),
+            (0.72, 0.45, 0.22, theme.accent),
+            (0.20, 0.30, 0.18, theme.highlight),
+            (0.80, 0.80, 0.15, theme.highlight),
+            (0.50, 0.25, 0.20, theme.accent),
+            (0.15, 0.60, 0.10, theme.highlight),
+            (0.85, 0.20, 0.12, theme.accent),
+        ]
+        
+        for spot in spotDefs {
+            guard let spotImage = radialGradient(
+                center: CIVector(x: size.width * spot.cx, y: size.height * spot.cy),
+                innerRadius: 0,
+                outerRadius: size.width * spot.r,
+                innerColor: spot.color,
+                outerColor: transparent
+            ) else { continue }
+            
+            let blend = CIFilter.screenBlendMode()
+            blend.backgroundImage = composite
+            blend.inputImage = spotImage
+            if let result = blend.outputImage {
+                composite = result
+            }
+        }
+        
+        let blur = CIFilter.gaussianBlur()
+        blur.inputImage = composite
+        blur.radius = 40
+        guard let blurred = blur.outputImage else { return nil }
+        
+        let rect = CGRect(origin: .zero, size: size)
+        guard let cgImage = context.createCGImage(blurred, from: rect) else { return nil }
+        
+        return NSImage(cgImage: cgImage, size: size)
+    }
+    
+    private static func radialGradient(center: CIVector, innerRadius: CGFloat, outerRadius: CGFloat, innerColor: CIColor, outerColor: CIColor) -> CIImage? {
+        let filter = CIFilter.radialGradient()
+        filter.center = CGPoint(x: center.x, y: center.y)
+        filter.radius0 = Float(innerRadius)
+        filter.radius1 = Float(outerRadius)
+        filter.color0 = innerColor
+        filter.color1 = outerColor
+        return filter.outputImage
     }
 }

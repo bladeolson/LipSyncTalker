@@ -5,6 +5,7 @@ enum AppMode: String, CaseIterable {
     case single = "Single"
     case conversation = "Conversation"
     case chatShow = "Chat Show"
+    case quartet = "Quartet"
 }
 
 struct ContentView: View {
@@ -23,6 +24,7 @@ struct ContentView: View {
     @State private var selectedHead = "head"
     @State private var availableHeads: [String] = ["head"]
     @State private var appMode: AppMode = .single
+    @State private var hostMessage = ""
     
     init() {
         let client = OllamaClient()
@@ -39,7 +41,7 @@ struct ContentView: View {
         switch appMode {
         case .single: return 1
         case .conversation: return 2
-        case .chatShow: return 4
+        case .chatShow, .quartet: return 4
         }
     }
     
@@ -69,6 +71,8 @@ struct ContentView: View {
                         multiModeControls(count: 2)
                     case .chatShow:
                         multiModeControls(count: 4)
+                    case .quartet:
+                        quartetModeControls
                     }
                     
                     Spacer()
@@ -87,7 +91,7 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .conversation:
                 headsRow(indices: [0, 1])
-            case .chatShow:
+            case .chatShow, .quartet:
                 headsGrid
             }
         }
@@ -206,6 +210,22 @@ struct ContentView: View {
                 personaConfig(index: i)
             }
             
+            GroupBox("AI Backgrounds") {
+                HStack {
+                    Button(convoController.isGeneratingBackgrounds ? "Generating..." : "Generate AI Backgrounds") {
+                        let sdHost = host
+                        convoController.generateBackgrounds(sdHost: sdHost, ollamaModel: model, count: count)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(convoController.isGeneratingBackgrounds)
+                    
+                    if convoController.isGeneratingBackgrounds {
+                        ProgressView()
+                            .scaleEffect(0.7)
+                    }
+                }
+            }
+            
             topicAndControls(count: count)
             conversationLogView(count: count)
         }
@@ -215,6 +235,8 @@ struct ContentView: View {
         let persona = convoController.personas[index]
         let colors: [Color] = [.blue, .green, .orange, .purple]
         let color = colors[index % colors.count]
+        
+        let isRandomizing = convoController.randomizingPersona.contains(index)
         
         return GroupBox("Persona \(index + 1) — \(persona.name)") {
             VStack(alignment: .leading, spacing: 4) {
@@ -226,6 +248,22 @@ struct ContentView: View {
                         set: { persona.name = $0 }
                     ))
                     .textFieldStyle(.roundedBorder)
+                    
+                    Button {
+                        ollamaClient.updateSettings(host: host, port: Int(port) ?? 11434)
+                        convoController.randomizePersona(index: index, ollamaModel: model, sdHost: host)
+                    } label: {
+                        if isRandomizing {
+                            ProgressView()
+                                .scaleEffect(0.6)
+                                .frame(width: 20, height: 20)
+                        } else {
+                            Image(systemName: "dice.fill")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isRandomizing || convoController.isConversing)
+                    .help("Randomize character & background")
                 }
                 HStack {
                     Text("Head:")
@@ -249,6 +287,35 @@ struct ContentView: View {
                     }
                     .labelsHidden()
                 }
+                HStack(spacing: 8) {
+                    HStack(spacing: 4) {
+                        Text("Rate:")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Slider(value: Binding(
+                            get: { persona.rate },
+                            set: { persona.rate = $0 }
+                        ), in: 0.3...0.65, step: 0.01)
+                        Text(String(format: "%.2f", persona.rate))
+                            .font(.caption2)
+                            .monospacedDigit()
+                            .frame(width: 30)
+                    }
+                    HStack(spacing: 4) {
+                        Text("Pitch:")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Slider(value: Binding(
+                            get: { persona.pitchMultiplier },
+                            set: { persona.pitchMultiplier = $0 }
+                        ), in: 0.5...1.5, step: 0.01)
+                        Text(String(format: "%.2f", persona.pitchMultiplier))
+                            .font(.caption2)
+                            .monospacedDigit()
+                            .frame(width: 30)
+                    }
+                }
+                
                 TextEditor(text: Binding(
                     get: { persona.systemPrompt },
                     set: { persona.systemPrompt = $0 }
@@ -281,32 +348,98 @@ struct ContentView: View {
     }
     
     private func topicAndControls(count: Int) -> some View {
-        GroupBox("Topic") {
-            VStack(alignment: .leading, spacing: 8) {
-                TextEditor(text: $promptText)
-                    .frame(height: 50)
-                    .border(Color.gray.opacity(0.3))
-                
-                HStack {
-                    if convoController.isConversing {
-                        Button("Stop") {
-                            convoController.stopConversation()
+        VStack(alignment: .leading, spacing: 8) {
+            GroupBox("Topic") {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextEditor(text: $promptText)
+                        .frame(height: 50)
+                        .border(Color.gray.opacity(0.3))
+                    
+                    HStack {
+                        if convoController.isConversing {
+                            Button("Stop") {
+                                convoController.stopConversation()
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.red)
+                        } else {
+                            Button(count == 2 ? "Start Conversation" : "Start Chat Show") {
+                                ollamaClient.updateSettings(host: host, port: Int(port) ?? 11434)
+                                convoController.startConversation(topic: promptText, ollamaModel: model, participantCount: count)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(promptText.trimmingCharacters(in: .whitespaces).isEmpty)
                         }
-                        .buttonStyle(.bordered)
-                        .tint(.red)
-                    } else {
-                        Button(count == 2 ? "Start Conversation" : "Start Chat Show") {
-                            ollamaClient.updateSettings(host: host, port: Int(port) ?? 11434)
-                            convoController.startConversation(topic: promptText, ollamaModel: model, participantCount: count)
+                        
+                        if !convoController.currentSpeaker.isEmpty {
+                            Text("\(convoController.currentSpeaker) is speaking...")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
+            
+            if convoController.isConversing {
+                GroupBox("Host Interjection") {
+                    HStack(spacing: 6) {
+                        TextField("Ask a question or steer the conversation...", text: $hostMessage)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { sendHostMessage(count: count) }
+                        
+                        Button {
+                            sendHostMessage(count: count)
+                        } label: {
+                            Image(systemName: "paperplane.fill")
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(promptText.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(hostMessage.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
+                }
+            }
+        }
+    }
+    
+    private func sendHostMessage(count: Int) {
+        let text = hostMessage.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return }
+        convoController.injectHostMessage(text, participantCount: count)
+        hostMessage = ""
+    }
+    
+    // MARK: - Quartet Mode
+    
+    private var quartetModeControls: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(0..<4, id: \.self) { i in
+                personaConfig(index: i)
+            }
+            
+            GroupBox("Lyrics") {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextEditor(text: $promptText)
+                        .frame(height: 80)
+                        .border(Color.gray.opacity(0.3))
+                        .font(.body)
                     
-                    if !convoController.currentSpeaker.isEmpty {
-                        Text("\(convoController.currentSpeaker) is speaking...")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                    HStack {
+                        if convoController.isSinging {
+                            Button("Stop") {
+                                convoController.stopQuartet()
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.red)
+                            
+                            Text("Singing...")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        } else {
+                            Button("Sing Together") {
+                                convoController.startQuartet(lyrics: promptText, count: 4)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(promptText.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
                     }
                 }
             }
@@ -368,7 +501,9 @@ struct ContentView: View {
                     set: { persona.headLoaded = $0 }
                 ),
                 blendShapeAdapter: persona.adapter,
-                modelName: persona.headModel
+                modelName: persona.headModel,
+                backgroundIndex: index,
+                backgroundImage: persona.backgroundImage
             )
             .id("p\(index)-\(persona.headModel)")
         }

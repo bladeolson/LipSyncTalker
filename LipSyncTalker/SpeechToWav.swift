@@ -1,67 +1,170 @@
 import Foundation
+import AVFoundation
 
 struct SpeechToWav {
     
-    /// Fetches available English voices from the `say` command
     static func availableVoices() async -> [String] {
-        let process = Process()
-        process.launchPath = "/usr/bin/say"
-        process.arguments = ["-v", "?"]
+        let voices = AVSpeechSynthesisVoice.speechVoices()
+            .filter { $0.language.hasPrefix("en") }
         
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        
-        do {
-            try process.run()
-            process.waitUntilExit()
-        } catch {
-            return ["Samantha", "Daniel", "Fred", "Karen"]
+        var bestByName: [String: AVSpeechSynthesisVoice] = [:]
+        for v in voices {
+            if let existing = bestByName[v.name] {
+                if v.quality.rawValue > existing.quality.rawValue {
+                    bestByName[v.name] = v
+                }
+            } else {
+                bestByName[v.name] = v
+            }
         }
         
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        guard let output = String(data: data, encoding: .utf8) else {
-            return ["Samantha", "Daniel", "Fred", "Karen"]
-        }
+        // Only show premium (★) and enhanced (✦) voices
+        let premium = bestByName.values
+            .filter { $0.quality == .premium || $0.quality == .enhanced }
+            .sorted {
+                if $0.quality.rawValue != $1.quality.rawValue {
+                    return $0.quality.rawValue > $1.quality.rawValue
+                }
+                return $0.name < $1.name
+            }
+            .map { v -> String in
+                let badge = v.quality == .premium ? " ★" : " ✦"
+                return v.name + badge
+            }
         
-        var voices: [String] = []
-        for line in output.components(separatedBy: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty else { continue }
-            
-            // Only include English voices, skip novelty ones
-            guard trimmed.contains("en_US") || trimmed.contains("en_GB")
-                    || trimmed.contains("en_AU") || trimmed.contains("en_IN") else { continue }
-            
-            // Extract voice name (everything before the locale column)
-            let parts = trimmed.split(separator: " ", maxSplits: 1)
-            guard let name = parts.first else { continue }
-            let voiceName = String(name)
-            
-            let novelty = ["Bad News", "Bahh", "Bells", "Boing", "Bubbles",
-                           "Cellos", "Jester", "Organ", "Superstar", "Trinoids",
-                           "Whisper", "Wobble", "Zarvox", "Good News"]
-            if novelty.contains(voiceName) { continue }
-            
-            voices.append(voiceName)
-        }
-        
-        // Remove duplicates (some voices appear for multiple locales)
-        var seen = Set<String>()
-        let unique = voices.filter { seen.insert($0).inserted }
-        return unique.isEmpty ? ["Samantha", "Daniel", "Fred", "Karen"] : unique
+        return premium.isEmpty ? ["Samantha", "Daniel", "Fred", "Karen"] : premium
     }
     
-    static func synthesizeSpeech(text: String, voice: String? = nil) async throws -> URL {
-        let tempDirectory = FileManager.default.temporaryDirectory
-        let outputFileName = UUID().uuidString + ".wav"
-        let outputURL = tempDirectory.appendingPathComponent(outputFileName)
+    static func cleanVoiceName(_ displayName: String) -> String {
+        displayName
+            .replacingOccurrences(of: " ★", with: "")
+            .replacingOccurrences(of: " ✦", with: "")
+    }
+    
+    static func synthesizeSpeech(
+        text: String,
+        voice: String? = nil,
+        rate: Float = AVSpeechUtteranceDefaultSpeechRate,
+        pitchMultiplier: Float = 1.0
+    ) async throws -> URL {
+        let cleanName = voice.map { cleanVoiceName($0) }
+        
+        // Try AVSpeechSynthesizer first (better quality + pitch/rate control)
+        if let url = try? await synthesizeWithAVSpeech(text: text, voiceName: cleanName, rate: rate, pitchMultiplier: pitchMultiplier) {
+            return url
+        }
+        
+        // Fallback to `say` command (always works, supports rate but not pitch)
+        print("⚠️ AVSpeechSynthesizer failed, falling back to say command")
+        return try await synthesizeWithSayCommand(text: text, voiceName: cleanName, rate: rate)
+    }
+    
+    // MARK: - AVSpeechSynthesizer path
+    
+    private static func synthesizeWithAVSpeech(
+        text: String,
+        voiceName: String?,
+        rate: Float,
+        pitchMultiplier: Float
+    ) async throws -> URL {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let utterance = AVSpeechUtterance(string: text)
+                
+                if let name = voiceName {
+                    let matching = AVSpeechSynthesisVoice.speechVoices()
+                        .filter { $0.language.hasPrefix("en") && $0.name == name }
+                        .sorted { $0.quality.rawValue > $1.quality.rawValue }
+                    if let best = matching.first {
+                        utterance.voice = best
+                    }
+                }
+                
+                utterance.rate = rate
+                utterance.pitchMultiplier = max(0.5, min(2.0, pitchMultiplier))
+                
+                let outputURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(UUID().uuidString + ".wav")
+                
+                let synthesizer = AVSpeechSynthesizer()
+                let semaphore = DispatchSemaphore(value: 0)
+                var audioBuffers: [AVAudioPCMBuffer] = []
+                var outputFormat: AVAudioFormat?
+                var synthesisError: Error?
+                var resultURL: URL?
+                
+                synthesizer.write(utterance) { buffer in
+                    guard let pcmBuffer = buffer as? AVAudioPCMBuffer else { return }
+                    
+                    if pcmBuffer.frameLength == 0 {
+                        if let fmt = outputFormat, !audioBuffers.isEmpty {
+                            do {
+                                let audioFile = try AVAudioFile(forWriting: outputURL, settings: fmt.settings)
+                                for buf in audioBuffers {
+                                    try audioFile.write(from: buf)
+                                }
+                                resultURL = outputURL
+                            } catch {
+                                synthesisError = error
+                            }
+                        } else {
+                            synthesisError = NSError(
+                                domain: "SpeechToWav", code: -1,
+                                userInfo: [NSLocalizedDescriptionKey: "No audio buffers received"]
+                            )
+                        }
+                        semaphore.signal()
+                    } else {
+                        outputFormat = pcmBuffer.format
+                        audioBuffers.append(pcmBuffer)
+                    }
+                }
+                
+                // Keep thread alive until synthesis completes (timeout 30s)
+                let result = semaphore.wait(timeout: .now() + 30)
+                
+                // Extra retain to prevent premature deallocation
+                _ = synthesizer
+                
+                if result == .timedOut {
+                    continuation.resume(throwing: NSError(
+                        domain: "SpeechToWav", code: -2,
+                        userInfo: [NSLocalizedDescriptionKey: "Speech synthesis timed out"]
+                    ))
+                } else if let error = synthesisError {
+                    continuation.resume(throwing: error)
+                } else if let url = resultURL {
+                    print("✅ AVSpeechSynthesizer → \(url.lastPathComponent)")
+                    continuation.resume(returning: url)
+                } else {
+                    continuation.resume(throwing: NSError(
+                        domain: "SpeechToWav", code: -3,
+                        userInfo: [NSLocalizedDescriptionKey: "Unknown synthesis error"]
+                    ))
+                }
+            }
+        }
+    }
+    
+    // MARK: - say command fallback
+    
+    private static func synthesizeWithSayCommand(
+        text: String,
+        voiceName: String?,
+        rate: Float
+    ) async throws -> URL {
+        let outputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".wav")
         
         let process = Process()
         process.launchPath = "/usr/bin/say"
         
-        var args = ["-o", outputURL.path, "--data-format=LEF32@22050"]
-        if let voice = voice, !voice.isEmpty {
-            args.insert(contentsOf: ["-v", voice], at: 0)
+        // Map AVSpeechSynthesizer rate (0.0-1.0, default 0.5) to say WPM (default ~175)
+        let wpm = Int(90 + rate * 260)
+        
+        var args = ["-o", outputURL.path, "--data-format=LEF32@22050", "-r", "\(wpm)"]
+        if let name = voiceName, !name.isEmpty {
+            args.insert(contentsOf: ["-v", name], at: 0)
         }
         args.append(text)
         process.arguments = args
@@ -72,13 +175,16 @@ struct SpeechToWav {
         return try await withCheckedThrowingContinuation { continuation in
             process.terminationHandler = { p in
                 if p.terminationStatus == 0 {
-                    print("✅ Speech synthesized to: \(outputURL.path)")
+                    print("✅ say command → \(outputURL.lastPathComponent)")
                     continuation.resume(returning: outputURL)
                 } else {
                     let errorData = pipe.fileHandleForReading.readDataToEndOfFile()
                     let errorString = String(data: errorData, encoding: .utf8) ?? "Unknown error"
-                    print("❌ Speech synthesis failed: \(errorString)")
-                    continuation.resume(throwing: NSError(domain: "SpeechToWav", code: Int(p.terminationStatus), userInfo: [NSLocalizedDescriptionKey: errorString]))
+                    continuation.resume(throwing: NSError(
+                        domain: "SpeechToWav",
+                        code: Int(p.terminationStatus),
+                        userInfo: [NSLocalizedDescriptionKey: errorString]
+                    ))
                 }
             }
             

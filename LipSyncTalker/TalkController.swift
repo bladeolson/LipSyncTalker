@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import AppKit
+import AVFoundation
 
 class TalkController: ObservableObject {
     private let ollamaClient: OllamaClient
@@ -8,6 +9,7 @@ class TalkController: ObservableObject {
     private let blendShapeAdapter: BlendShapeAdapter
     
     private var animationTimer: Timer?
+    private var animationStartTime: Date?
     
     @Published var isSpeaking: Bool = false
     @Published var lastResponse: String = ""
@@ -64,11 +66,19 @@ class TalkController: ObservableObject {
     }
     
     private func speakText(_ text: String) async {
-        let voice = await MainActor.run { selectedVoice }
+        let voice = await MainActor.run { SpeechToWav.cleanVoiceName(selectedVoice) }
         do {
-            let wavURL = try await SpeechToWav.synthesizeSpeech(text: text, voice: voice)
+            let wavURL = try await SpeechToWav.synthesizeSpeech(text: text, voice: voice, rate: AVSpeechUtteranceDefaultSpeechRate, pitchMultiplier: 1.0)
+            
+            var duration: Float = 0
+            if let audioFile = try? AVAudioFile(forReading: wavURL) {
+                duration = Float(audioFile.length) / Float(audioFile.processingFormat.sampleRate)
+            }
             
             await MainActor.run {
+                if duration > 0 {
+                    blendShapeAdapter.prepareVisemeTimeline(text: text, duration: duration)
+                }
                 startAnimation()
             }
             
@@ -93,16 +103,18 @@ class TalkController: ObservableObject {
     @MainActor
     private func startAnimation() {
         stopAnimation()
+        animationStartTime = Date()
         
         var frameCount = 0
         animationTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             let raw = self.audioTracker.currentAmplitude
             let amplitude = min(raw * 4.0, 1.0)
-            self.blendShapeAdapter.setMouthOpenness(amplitude)
+            let elapsed = Float(Date().timeIntervalSince(self.animationStartTime ?? Date()))
+            self.blendShapeAdapter.setMouthFromTimeline(elapsed: elapsed, amplitude: amplitude)
             frameCount += 1
             if frameCount % 30 == 1 {
-                print("🎤 f\(frameCount): raw=\(String(format: "%.3f", raw)) amp=\(String(format: "%.2f", amplitude))")
+                print("🎤 f\(frameCount): raw=\(String(format: "%.3f", raw)) amp=\(String(format: "%.2f", amplitude)) t=\(String(format: "%.1f", elapsed))s")
             }
         }
         print("🎬 Animation timer started")
