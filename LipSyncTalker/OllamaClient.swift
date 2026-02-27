@@ -4,6 +4,13 @@ import Combine // Added Combine for ObservableObject
 struct OllamaMessage: Codable {
     let role: String
     let content: String
+    var images: [String]?
+    
+    init(role: String, content: String, images: [String]? = nil) {
+        self.role = role
+        self.content = content
+        self.images = images
+    }
 }
 
 struct OllamaChatRequest: Codable {
@@ -83,6 +90,13 @@ class OllamaClient: ObservableObject {
             print("❌ OllamaClient testConnection error: \(error.localizedDescription)")
             return .failure(error)
         }
+    }
+    
+    func chatWithVision(model: String, prompt: String, imageBase64: String) async -> Result<String, Error> {
+        let messages = [
+            OllamaMessage(role: "user", content: prompt, images: [imageBase64])
+        ]
+        return await chat(model: model, messages: messages)
     }
     
     func chat(model: String, messages: [OllamaMessage]) async -> Result<String, Error> {

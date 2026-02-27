@@ -396,6 +396,50 @@ struct ContentView: View {
                         .disabled(hostMessage.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                 }
+                
+                GroupBox("Eyes & Ears") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Button {
+                                ollamaClient.updateSettings(host: host, port: Int(port) ?? 11434)
+                                convoController.showCamera(camHost: host, visionModel: "llava:7b", participantCount: count)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if convoController.isShowingCamera {
+                                        ProgressView().scaleEffect(0.6).frame(width: 14, height: 14)
+                                    } else {
+                                        Image(systemName: "camera.fill")
+                                    }
+                                    Text("Show Camera")
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(convoController.isShowingCamera)
+                            
+                            Button {
+                                convoController.listenToHost(camHost: host, participantCount: count, seconds: 5)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if convoController.isListeningMic {
+                                        ProgressView().scaleEffect(0.6).frame(width: 14, height: 14)
+                                    } else {
+                                        Image(systemName: "mic.fill")
+                                    }
+                                    Text("Listen (5s)")
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(convoController.isListeningMic)
+                        }
+                        
+                        if let desc = convoController.lastSnapshotDescription {
+                            Text(desc)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(3)
+                        }
+                    }
+                }
             }
         }
     }

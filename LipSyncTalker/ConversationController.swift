@@ -422,6 +422,107 @@ class ConversationController: ObservableObject {
         isSinging = false
     }
     
+    // MARK: - Camera & Microphone (Eyes & Ears)
+    
+    @Published var isShowingCamera = false
+    @Published var isListeningMic = false
+    @Published var lastSnapshotDescription: String?
+    
+    func showCamera(camHost: String, visionModel: String, participantCount: Int) {
+        guard !isShowingCamera else { return }
+        isShowingCamera = true
+        
+        Task {
+            defer { Task { @MainActor in self.isShowingCamera = false } }
+            
+            // 1. Get snapshot from cam-server
+            guard let snapshotURL = URL(string: "http://\(camHost):7861/snapshot") else { return }
+            
+            do {
+                var request = URLRequest(url: snapshotURL)
+                request.timeoutInterval = 10
+                let (data, _) = try await URLSession.shared.data(for: request)
+                
+                guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let imageBase64 = json["image"] as? String else {
+                    print("❌ Failed to parse snapshot response")
+                    return
+                }
+                
+                print("📷 Got snapshot, sending to vision model...")
+                
+                // 2. Send to llava for description
+                let prompt = "You are watching a live TV talk show. The host is showing you something on camera. Describe what you see concisely in 1-2 sentences. Focus on the main subject."
+                let result = await ollamaClient.chatWithVision(model: visionModel, prompt: prompt, imageBase64: imageBase64)
+                
+                guard case .success(let description) = result else {
+                    if case .failure(let error) = result {
+                        print("❌ Vision model error: \(error)")
+                    }
+                    return
+                }
+                
+                let trimmed = description.trimmingCharacters(in: .whitespacesAndNewlines)
+                print("📷 Vision: \(trimmed)")
+                
+                await MainActor.run {
+                    lastSnapshotDescription = trimmed
+                }
+                
+                // 3. Inject into conversation as a host action
+                let hostMessage = "Host shows something on camera: \(trimmed)"
+                let count = min(participantCount, personas.count)
+                
+                interjectionLock.lock()
+                pendingInterjections.append(hostMessage)
+                interjectionLock.unlock()
+                
+                await MainActor.run {
+                    conversationLog.append(ConversationLine(speaker: "Camera", text: trimmed))
+                }
+                
+            } catch {
+                print("❌ Camera snapshot error: \(error)")
+            }
+        }
+    }
+    
+    func listenToHost(camHost: String, participantCount: Int, seconds: Int = 5) {
+        guard !isListeningMic else { return }
+        isListeningMic = true
+        
+        Task {
+            defer { Task { @MainActor in self.isListeningMic = false } }
+            
+            guard let listenURL = URL(string: "http://\(camHost):7861/listen?seconds=\(seconds)") else { return }
+            
+            do {
+                var request = URLRequest(url: listenURL)
+                request.httpMethod = "POST"
+                request.timeoutInterval = TimeInterval(seconds + 15)
+                
+                print("🎤 Listening for \(seconds)s...")
+                let (data, _) = try await URLSession.shared.data(for: request)
+                
+                guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let text = json["text"] as? String, !text.isEmpty else {
+                    print("❌ No speech detected or failed to parse")
+                    return
+                }
+                
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                print("🎤 Heard: \(trimmed)")
+                
+                await MainActor.run {
+                    self.injectHostMessage(trimmed, participantCount: participantCount)
+                }
+                
+            } catch {
+                print("❌ Listen error: \(error)")
+            }
+        }
+    }
+    
     // MARK: - Randomize Persona
     
     @Published var randomizingPersona: Set<Int> = []
