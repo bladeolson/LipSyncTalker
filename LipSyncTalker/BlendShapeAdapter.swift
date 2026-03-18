@@ -3,9 +3,10 @@ import Foundation
 import Combine
 
 class BlendShapeAdapter: ObservableObject {
-    // All morphers that share the same blend shape set (CC3 splits body into primitives)
     private var allMorphers: [(morpher: SCNMorpher, nameToIndex: [String: Int])] = []
+    private var faceMorphers: [(morpher: SCNMorpher, nameToIndex: [String: Int])] = []
     private var teethMorphers: [(morpher: SCNMorpher, nameToIndex: [String: Int])] = []
+    private var isFullBody = false
     private var blendShapeNames: [String] = []
     private var selectedMouthShape: String?
     
@@ -90,48 +91,48 @@ class BlendShapeAdapter: ObservableObject {
     
     private let arkitPoses: [VisemePose] = [
         VisemePose(shapes: [
-            "jawOpen": 0.6,
-            "mouthLowerDownLeft": 0.3, "mouthLowerDownRight": 0.3,
-            "mouthShrugLower": 0.15
+            "jawOpen": 0.8,
+            "mouthLowerDownLeft": 0.4, "mouthLowerDownRight": 0.4,
+            "mouthShrugLower": 0.2
         ]),
         VisemePose(shapes: [
-            "jawOpen": 0.35,
-            "mouthFunnel": 0.55,
-            "mouthPucker": 0.2
+            "jawOpen": 0.5,
+            "mouthFunnel": 0.7,
+            "mouthPucker": 0.3
         ]),
         VisemePose(shapes: [
-            "jawOpen": 0.15,
-            "mouthStretchLeft": 0.35, "mouthStretchRight": 0.35,
-            "mouthSmileLeft": 0.15, "mouthSmileRight": 0.15
+            "jawOpen": 0.25,
+            "mouthStretchLeft": 0.5, "mouthStretchRight": 0.5,
+            "mouthSmileLeft": 0.2, "mouthSmileRight": 0.2
         ]),
         VisemePose(shapes: [
-            "jawOpen": 0.05,
-            "mouthClose": 0.4,
-            "mouthPressLeft": 0.3, "mouthPressRight": 0.3,
-            "mouthRollLower": 0.15, "mouthRollUpper": 0.15
-        ]),
-        VisemePose(shapes: [
-            "jawOpen": 0.1,
-            "mouthLowerDownLeft": 0.2, "mouthLowerDownRight": 0.2,
-            "mouthUpperUpLeft": 0.2, "mouthUpperUpRight": 0.2,
-            "mouthShrugUpper": 0.25
+            "jawOpen": 0.08,
+            "mouthClose": 0.5,
+            "mouthPressLeft": 0.4, "mouthPressRight": 0.4,
+            "mouthRollLower": 0.2, "mouthRollUpper": 0.2
         ]),
         VisemePose(shapes: [
             "jawOpen": 0.2,
-            "mouthFunnel": 0.1,
-            "mouthLowerDownLeft": 0.15, "mouthLowerDownRight": 0.15
+            "mouthLowerDownLeft": 0.3, "mouthLowerDownRight": 0.3,
+            "mouthUpperUpLeft": 0.3, "mouthUpperUpRight": 0.3,
+            "mouthShrugUpper": 0.35
+        ]),
+        VisemePose(shapes: [
+            "jawOpen": 0.35,
+            "mouthFunnel": 0.15,
+            "mouthLowerDownLeft": 0.25, "mouthLowerDownRight": 0.25
         ]),
     ]
     
     private let cc3Poses: [VisemePose] = [
-        VisemePose(shapes: ["cc3_Open": 0.8, "jawOpen": 0.2]),
-        VisemePose(shapes: ["cc3_Tight_O": 0.8, "jawOpen": 0.12]),
-        VisemePose(shapes: ["cc3_Wide": 0.8, "jawOpen": 0.06]),
-        VisemePose(shapes: ["cc3_Explosive": 0.8]),
-        VisemePose(shapes: ["cc3_Dental_Lip": 0.8, "jawOpen": 0.03]),
-        VisemePose(shapes: ["cc3_Affricate": 0.7, "jawOpen": 0.06]),
-        VisemePose(shapes: ["cc3_Lip_Open": 0.7, "jawOpen": 0.15]),
-        VisemePose(shapes: ["cc3_Tight": 0.8]),
+        VisemePose(shapes: ["cc3_Open": 1.0, "jawOpen": 0.55, "mouthLowerDownLeft": 0.2, "mouthLowerDownRight": 0.2]),
+        VisemePose(shapes: ["cc3_Tight_O": 1.0, "jawOpen": 0.35, "mouthFunnel": 0.3]),
+        VisemePose(shapes: ["cc3_Wide": 1.0, "jawOpen": 0.2, "mouthStretchLeft": 0.2, "mouthStretchRight": 0.2]),
+        VisemePose(shapes: ["cc3_Explosive": 1.0, "mouthClose": 0.3, "mouthPressLeft": 0.2, "mouthPressRight": 0.2]),
+        VisemePose(shapes: ["cc3_Dental_Lip": 1.0, "jawOpen": 0.15, "mouthUpperUpLeft": 0.15, "mouthUpperUpRight": 0.15]),
+        VisemePose(shapes: ["cc3_Affricate": 0.9, "jawOpen": 0.2, "mouthStretchLeft": 0.15, "mouthStretchRight": 0.15]),
+        VisemePose(shapes: ["cc3_Lip_Open": 0.9, "jawOpen": 0.4, "mouthLowerDownLeft": 0.15, "mouthLowerDownRight": 0.15]),
+        VisemePose(shapes: ["cc3_Tight": 1.0, "mouthClose": 0.2]),
     ]
     
     private var activePoses: [VisemePose] = []
@@ -210,7 +211,9 @@ class BlendShapeAdapter: ObservableObject {
     
     func setup(with rootNode: SCNNode) {
         allMorphers = []
+        faceMorphers = []
         teethMorphers = []
+        isFullBody = hasBodySkeleton(in: rootNode)
         
         collectAllMorphers(in: rootNode)
         
@@ -219,11 +222,16 @@ class BlendShapeAdapter: ObservableObject {
             return
         }
         
+        if faceMorphers.isEmpty {
+            faceMorphers = allMorphers
+            print("📋 No dedicated face morphers found — using all morphers for face shapes")
+        }
+        
         let primaryMorpher = allMorphers.max(by: { $0.morpher.targets.count < $1.morpher.targets.count })!.morpher
         primaryMorpher.calculationMode = .additive
         
         print("📋 Primary SCNMorpher has \(primaryMorpher.targets.count) blend shape targets")
-        print("📋 Total morphers collected: \(allMorphers.count) body + \(teethMorphers.count) teeth")
+        print("📋 Total morphers: \(allMorphers.count) all, \(faceMorphers.count) face, \(teethMorphers.count) teeth, fullBody=\(isFullBody)")
         
         extractAllBlendShapeNames()
         
@@ -266,7 +274,6 @@ class BlendShapeAdapter: ObservableObject {
         }
     }
     
-    /// Walks the scene graph and collects morphers, grouping body vs teeth
     private func collectAllMorphers(in node: SCNNode) {
         if let morpher = node.morpher, morpher.targets.count > 0 {
             var nameToIdx: [String: Int] = [:]
@@ -283,7 +290,17 @@ class BlendShapeAdapter: ObservableObject {
                 print("🦷 Teeth morpher on \"\(node.name ?? "?")\": \(morpher.targets.count) targets")
             } else {
                 allMorphers.append((morpher: morpher, nameToIndex: nameToIdx))
-                print("📦 Body morpher on \"\(node.name ?? "?")\": \(morpher.targets.count) targets")
+                
+                let isFace = nodeName.contains("head") || nodeName.contains("face")
+                    || parentName.contains("head") || parentName.contains("face")
+                    || nameToIdx.keys.contains(where: { $0.hasPrefix("V_") || $0.contains("Jaw_Open") || $0.contains("jawOpen") })
+                
+                if isFace {
+                    faceMorphers.append((morpher: morpher, nameToIndex: nameToIdx))
+                    print("😊 Face morpher on \"\(node.name ?? "?")\": \(morpher.targets.count) targets")
+                } else {
+                    print("📦 Body morpher on \"\(node.name ?? "?")\": \(morpher.targets.count) targets")
+                }
             }
         }
         for child in node.childNodes {
@@ -907,6 +924,7 @@ class BlendShapeAdapter: ObservableObject {
     
     private func isMouthShape(_ canonical: String) -> Bool {
         canonical.hasPrefix("mouth") || canonical.hasPrefix("jaw") || canonical.hasPrefix("cc3_")
+            || canonical.hasPrefix("V_")
     }
     
     private func clearIdleExpressions() {
@@ -918,16 +936,24 @@ class BlendShapeAdapter: ObservableObject {
         activeIdleNames = []
     }
     
-    // MARK: - Weight setters (broadcast to all morphers)
+    // MARK: - Weight setters (broadcast to morphers)
     
     private func setCanonical(_ canonical: String, value: Float) {
         guard let actual = resolve(canonical) else { return }
         let clamped = CGFloat(max(0, min(1, value)))
-        for entry in allMorphers {
+        let morphers = (isFullBody && isFaceShape(canonical)) ? faceMorphers : allMorphers
+        for entry in morphers {
             if let index = entry.nameToIndex[actual] {
                 entry.morpher.setWeight(clamped, forTargetAt: index)
             }
         }
+    }
+    
+    private func isFaceShape(_ canonical: String) -> Bool {
+        canonical.hasPrefix("mouth") || canonical.hasPrefix("jaw")
+            || canonical.hasPrefix("cc3_") || canonical.hasPrefix("brow")
+            || canonical.hasPrefix("eye") || canonical.hasPrefix("cheek")
+            || canonical.hasPrefix("nose")
     }
     
     private func setTeethCanonical(_ canonical: String, value: Float) {

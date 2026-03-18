@@ -25,6 +25,8 @@ struct ContentView: View {
     @State private var availableHeads: [String] = ["head"]
     @State private var appMode: AppMode = .single
     @State private var hostMessage = ""
+    @State private var micPressStart: Date?
+    @State private var isMicPressed = false
     
     init() {
         let client = OllamaClient()
@@ -84,16 +86,7 @@ struct ContentView: View {
             
             Divider()
             
-            switch appMode {
-            case .single:
-                SceneKitView(modelLoaded: $modelLoaded, blendShapeAdapter: blendShapeAdapter, modelName: selectedHead)
-                    .id(selectedHead)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            case .conversation:
-                headsRow(indices: [0, 1])
-            case .chatShow, .quartet:
-                headsGrid
-            }
+            stageView
         }
         .frame(minWidth: 1100, minHeight: 650)
         .onAppear {
@@ -162,6 +155,7 @@ struct ContentView: View {
                         Button("Send to Ollama") {
                             Task {
                                 ollamaClient.updateSettings(host: host, port: Int(port) ?? 11434)
+                                talkController.ttsHost = host
                                 await talkController.speakWithOllama(prompt: promptText, model: model)
                             }
                         }
@@ -169,6 +163,7 @@ struct ContentView: View {
                         .disabled(talkController.isSpeaking || !modelLoaded)
                         
                         Button("Talk (local text)") {
+                            talkController.ttsHost = host
                             Task { await talkController.speakLocalText(promptText) }
                         }
                         .buttonStyle(.bordered)
@@ -365,6 +360,7 @@ struct ContentView: View {
                         } else {
                             Button(count == 2 ? "Start Conversation" : "Start Chat Show") {
                                 ollamaClient.updateSettings(host: host, port: Int(port) ?? 11434)
+                                convoController.ttsHost = host
                                 convoController.startConversation(topic: promptText, ollamaModel: model, participantCount: count)
                             }
                             .buttonStyle(.borderedProminent)
@@ -416,20 +412,7 @@ struct ContentView: View {
                             .buttonStyle(.bordered)
                             .disabled(convoController.isShowingCamera)
                             
-                            Button {
-                                convoController.listenToHost(camHost: host, participantCount: count, seconds: 5)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    if convoController.isListeningMic {
-                                        ProgressView().scaleEffect(0.6).frame(width: 14, height: 14)
-                                    } else {
-                                        Image(systemName: "mic.fill")
-                                    }
-                                    Text("Listen (5s)")
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(convoController.isListeningMic)
+                            pushToTalkButton(count: count)
                         }
                         
                         if let desc = convoController.lastSnapshotDescription {
@@ -437,6 +420,19 @@ struct ContentView: View {
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                                 .lineLimit(3)
+                        }
+                        
+                        if let heard = convoController.lastHeardHostText {
+                            Text("Heard: \(heard)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(2)
+                        }
+                        
+                        if let status = convoController.lastListenStatus {
+                            Text(status)
+                                .font(.caption2)
+                                .foregroundColor(status.hasPrefix("Listen failed") ? .red : .secondary)
                         }
                     }
                 }
@@ -449,6 +445,114 @@ struct ContentView: View {
         guard !text.isEmpty else { return }
         convoController.injectHostMessage(text, participantCount: count)
         hostMessage = ""
+    }
+    
+    @ViewBuilder
+    private var stageView: some View {
+        switch appMode {
+        case .single:
+            SceneKitView(modelLoaded: $modelLoaded, blendShapeAdapter: blendShapeAdapter, modelName: selectedHead)
+                .id(selectedHead)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .conversation:
+            headsRow(indices: [0, 1])
+                .overlay(alignment: .bottomTrailing) { cameraPiPOverlay }
+        case .chatShow, .quartet:
+            headsGrid
+                .overlay(alignment: .bottomTrailing) { cameraPiPOverlay }
+        }
+    }
+    
+    @ViewBuilder
+    private var cameraPiPOverlay: some View {
+        if appMode != .single, convoController.lastSnapshotImage != nil || convoController.isShowingCamera {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Image(systemName: "video.fill")
+                    Text("Host Camera")
+                        .font(.caption2)
+                        .fontWeight(.semibold)
+                }
+                .foregroundColor(.white.opacity(0.9))
+                
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color.black.opacity(0.6))
+                    
+                    if let image = convoController.lastSnapshotImage {
+                        Image(nsImage: image)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        ProgressView()
+                            .scaleEffect(0.8)
+                    }
+                }
+                .frame(width: 240, height: 135)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .padding(8)
+            .background(Color.black.opacity(0.45))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(Color.white.opacity(0.25), lineWidth: 1)
+            )
+            .padding(16)
+        }
+    }
+
+    private func pushToTalkButton(count: Int) -> some View {
+        let activelyPressing = isMicPressed && !convoController.isListeningMic
+        let isBusy = convoController.isListeningMic
+        
+        return HStack(spacing: 4) {
+            if isBusy {
+                ProgressView().scaleEffect(0.6).frame(width: 14, height: 14)
+            } else {
+                Image(systemName: activelyPressing ? "mic.circle.fill" : "mic.fill")
+            }
+            Text(isBusy ? "Transcribing..." : (activelyPressing ? "Release to Send" : "Hold to Talk"))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(activelyPressing ? Color.red.opacity(0.2) : Color.gray.opacity(0.12))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .stroke(activelyPressing ? Color.red.opacity(0.65) : Color.gray.opacity(0.35), lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .allowsHitTesting(!isBusy)
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    beginPushToTalkPress()
+                }
+                .onEnded { _ in
+                    endPushToTalkPress(count: count)
+                }
+        )
+        .help("Press and hold to capture host speech, then release to send")
+    }
+
+    private func beginPushToTalkPress() {
+        guard !convoController.isListeningMic, !isMicPressed else { return }
+        isMicPressed = true
+        micPressStart = Date()
+    }
+
+    private func endPushToTalkPress(count: Int) {
+        guard isMicPressed else { return }
+        isMicPressed = false
+        
+        let heldSeconds = Date().timeIntervalSince(micPressStart ?? Date())
+        micPressStart = nil
+        
+        let listenSeconds = max(1, min(20, Int(ceil(heldSeconds))))
+        convoController.listenToHost(camHost: host, participantCount: count, seconds: listenSeconds)
     }
     
     // MARK: - Quartet Mode
@@ -595,6 +699,8 @@ struct ContentView: View {
     
     private func testConnection() async {
         ollamaClient.updateSettings(host: host, port: Int(port) ?? 11434)
+        talkController.refreshVoices(host: host)
+        convoController.refreshVoices(host: host)
         let result = await ollamaClient.testConnection()
         switch result {
         case .success:

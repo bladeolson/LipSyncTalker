@@ -3,7 +3,11 @@ import AVFoundation
 
 struct SpeechToWav {
     
-    static func availableVoices() async -> [String] {
+    static func isKokoroVoice(_ voice: String) -> Bool {
+        voice.hasPrefix("af_") || voice.hasPrefix("am_") || voice.hasPrefix("bf_") || voice.hasPrefix("bm_")
+    }
+    
+    static func availableAppleVoices() async -> [String] {
         let voices = AVSpeechSynthesisVoice.speechVoices()
             .filter { $0.language.hasPrefix("en") }
         
@@ -18,7 +22,6 @@ struct SpeechToWav {
             }
         }
         
-        // Only show premium (★) and enhanced (✦) voices
         let premium = bestByName.values
             .filter { $0.quality == .premium || $0.quality == .enhanced }
             .sorted {
@@ -35,8 +38,41 @@ struct SpeechToWav {
         return premium.isEmpty ? ["Samantha", "Daniel", "Fred", "Karen"] : premium
     }
     
+    static func fetchKokoroVoices(host: String) async -> [(id: String, label: String)] {
+        guard let url = URL(string: "http://\(host):7861/tts/voices") else { return [] }
+        do {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 3
+            let (data, _) = try await URLSession.shared.data(for: request)
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let voices = json["voices"] as? [String: String] else { return [] }
+            return voices.map { (id: $0.key, label: $0.value) }
+                .sorted { $0.label < $1.label }
+        } catch {
+            print("⚠️ Could not fetch Kokoro voices: \(error.localizedDescription)")
+            return []
+        }
+    }
+    
+    static func availableVoices(host: String? = nil) async -> [String] {
+        var all: [String] = []
+        
+        if let host = host {
+            let kokoro = await fetchKokoroVoices(host: host)
+            all += kokoro.map { "\($0.id) 🔊 \($0.label)" }
+        }
+        
+        let apple = await availableAppleVoices()
+        all += apple
+        
+        return all.isEmpty ? ["Samantha", "Daniel", "Fred", "Karen"] : all
+    }
+    
     static func cleanVoiceName(_ displayName: String) -> String {
-        displayName
+        if let spaceRange = displayName.range(of: " 🔊") {
+            return String(displayName[..<spaceRange.lowerBound])
+        }
+        return displayName
             .replacingOccurrences(of: " ★", with: "")
             .replacingOccurrences(of: " ✦", with: "")
     }
@@ -45,18 +81,29 @@ struct SpeechToWav {
         text: String,
         voice: String? = nil,
         rate: Float = AVSpeechUtteranceDefaultSpeechRate,
-        pitchMultiplier: Float = 1.0
+        pitchMultiplier: Float = 1.0,
+        ttsHost: String? = nil
     ) async throws -> URL {
         let cleanName = voice.map { cleanVoiceName($0) }
         
-        // Try AVSpeechSynthesizer first (better quality + pitch/rate control)
+        if let host = ttsHost, let voiceID = cleanName, isKokoroVoice(voiceID) {
+            if let url = try? await synthesizeWithKokoroServer(text: text, voice: voiceID, speed: rateToSpeed(rate), host: host) {
+                return url
+            }
+            print("⚠️ Kokoro TTS failed, falling back to Apple speech")
+        }
+        
         if let url = try? await synthesizeWithAVSpeech(text: text, voiceName: cleanName, rate: rate, pitchMultiplier: pitchMultiplier) {
             return url
         }
         
-        // Fallback to `say` command (always works, supports rate but not pitch)
         print("⚠️ AVSpeechSynthesizer failed, falling back to say command")
         return try await synthesizeWithSayCommand(text: text, voiceName: cleanName, rate: rate)
+    }
+    
+    private static func rateToSpeed(_ rate: Float) -> Float {
+        let normalized = (rate - 0.3) / (0.65 - 0.3)
+        return 0.8 + normalized * 0.6
     }
     
     // MARK: - AVSpeechSynthesizer path
@@ -144,6 +191,41 @@ struct SpeechToWav {
                 }
             }
         }
+    }
+    
+    // MARK: - Kokoro TTS server
+    
+    private static func synthesizeWithKokoroServer(
+        text: String,
+        voice: String,
+        speed: Float,
+        host: String
+    ) async throws -> URL {
+        guard let url = URL(string: "http://\(host):7861/tts") else {
+            throw NSError(domain: "SpeechToWav", code: -10, userInfo: [NSLocalizedDescriptionKey: "Invalid TTS URL"])
+        }
+        
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 30
+        
+        let body: [String: Any] = ["text": text, "voice": voice, "speed": speed]
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        
+        let (data, response) = try await URLSession.shared.data(for: request)
+        
+        guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
+            let errorMsg = String(data: data, encoding: .utf8) ?? "Unknown error"
+            throw NSError(domain: "SpeechToWav", code: -11, userInfo: [NSLocalizedDescriptionKey: "Kokoro TTS error: \(errorMsg)"])
+        }
+        
+        let outputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".wav")
+        try data.write(to: outputURL)
+        
+        print("✅ Kokoro TTS → \(outputURL.lastPathComponent) (\(data.count / 1024)KB, voice=\(voice))")
+        return outputURL
     }
     
     // MARK: - say command fallback

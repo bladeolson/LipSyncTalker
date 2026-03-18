@@ -15,6 +15,7 @@ class TalkController: ObservableObject {
     @Published var lastResponse: String = ""
     @Published var selectedVoice: String = "Samantha"
     @Published var availableVoices: [String] = ["Samantha"]
+    var ttsHost: String?
     
     init(ollamaClient: OllamaClient, audioTracker: AudioAmplitudeTracker, blendShapeAdapter: BlendShapeAdapter) {
         self.ollamaClient = ollamaClient
@@ -29,6 +30,19 @@ class TalkController: ObservableObject {
                     self.selectedVoice = first
                 }
                 print("🗣️ Available voices: \(voices.joined(separator: ", "))")
+            }
+        }
+    }
+    
+    func refreshVoices(host: String) {
+        ttsHost = host
+        Task {
+            let voices = await SpeechToWav.availableVoices(host: host)
+            await MainActor.run {
+                self.availableVoices = voices
+                if !voices.contains(self.selectedVoice), let first = voices.first {
+                    self.selectedVoice = first
+                }
             }
         }
     }
@@ -68,7 +82,7 @@ class TalkController: ObservableObject {
     private func speakText(_ text: String) async {
         let voice = await MainActor.run { SpeechToWav.cleanVoiceName(selectedVoice) }
         do {
-            let wavURL = try await SpeechToWav.synthesizeSpeech(text: text, voice: voice, rate: AVSpeechUtteranceDefaultSpeechRate, pitchMultiplier: 1.0)
+            let wavURL = try await SpeechToWav.synthesizeSpeech(text: text, voice: voice, rate: AVSpeechUtteranceDefaultSpeechRate, pitchMultiplier: 1.0, ttsHost: ttsHost)
             
             var duration: Float = 0
             if let audioFile = try? AVAudioFile(forReading: wavURL) {

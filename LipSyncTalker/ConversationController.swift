@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import AVFoundation
 import AppKit
+import Speech
 
 struct ConversationLine: Identifiable {
     let id = UUID()
@@ -42,6 +43,9 @@ class Persona: ObservableObject, Identifiable {
 class ConversationController: ObservableObject {
     private let ollamaClient: OllamaClient
     private let audioTracker: AudioAmplitudeTracker
+    private static let preferredPersonaVoices = ["am_adam", "af_bella", "am_fenrir", "bf_emma"]
+    private let localSpeechRecognizer = LocalSpeechRecognizer()
+    var ttsHost: String?
     
     private var animationTimer: Timer?
     private var idleTimer: Timer?
@@ -67,10 +71,10 @@ class ConversationController: ObservableObject {
     }
     
     let personas: [Persona] = [
-        Persona(id: 0, name: "Joan", systemPrompt: "You are Joan, a bold and offbeat fashion editor. Keep responses to 1 sentence.", voice: "Samantha", headModel: "Dude", rate: 0.52, pitchMultiplier: 1.15),
-        Persona(id: 1, name: "Rosie", systemPrompt: "You are Rosie, a magnetic and compassionate vocalist. Keep responses to 1 sentence.", voice: "Daniel", headModel: "NerdyLady", rate: 0.48, pitchMultiplier: 1.0),
-        Persona(id: 2, name: "Head", systemPrompt: "You are Head, a sassy comedian who thrives on sharp, biting humor. Keep responses to 1 sentence.", voice: "Fred", headModel: "head", rate: 0.54, pitchMultiplier: 1.08),
-        Persona(id: 3, name: "McGawski", systemPrompt: "You are McGawski, a wise and calm philosopher. Keep responses to 1 sentence.", voice: "Karen", headModel: "Farah", rate: 0.44, pitchMultiplier: 0.88),
+        Persona(id: 0, name: "Blade", systemPrompt: "You are Blade, a sharp-witted cyberpunk hacker with a dry sense of humor. Keep responses to 1 sentence.", voice: "am_adam", headModel: "Blade2026", rate: 0.50, pitchMultiplier: 0.92),
+        Persona(id: 1, name: "Delia", systemPrompt: "You are Delia, a warm and elegant jazz singer with a poetic soul. Keep responses to 1 sentence.", voice: "af_bella", headModel: "Delia", rate: 0.48, pitchMultiplier: 1.12),
+        Persona(id: 2, name: "Grover", systemPrompt: "You are Grover, a gruff but lovable retired detective who speaks in colorful metaphors. Keep responses to 1 sentence.", voice: "am_fenrir", headModel: "Grover", rate: 0.46, pitchMultiplier: 0.85),
+        Persona(id: 3, name: "Keiko", systemPrompt: "You are Keiko, a brilliant and excitable scientist who geeks out about everything. Keep responses to 1 sentence.", voice: "bf_emma", headModel: "NEWKEIKO", rate: 0.54, pitchMultiplier: 1.08),
     ]
     
     init(ollamaClient: OllamaClient, audioTracker: AudioAmplitudeTracker) {
@@ -81,6 +85,52 @@ class ConversationController: ObservableObject {
             let voices = await SpeechToWav.availableVoices()
             await MainActor.run {
                 self.availableVoices = voices
+                self.applyDefaultPersonaVoices(from: voices)
+            }
+        }
+    }
+    
+    func refreshVoices(host: String) {
+        ttsHost = host
+        Task {
+            let voices = await SpeechToWav.availableVoices(host: host)
+            await MainActor.run {
+                self.availableVoices = voices
+                self.applyDefaultPersonaVoices(from: voices)
+            }
+        }
+    }
+
+    @MainActor
+    private func applyDefaultPersonaVoices(from voices: [String]) {
+        guard !voices.isEmpty else { return }
+        
+        var usedDisplayVoices: Set<String> = []
+        
+        for index in 0..<personas.count {
+            let persona = personas[index]
+            let currentBase = SpeechToWav.cleanVoiceName(persona.voice)
+            
+            if let mappedCurrent = voices.first(where: { SpeechToWav.cleanVoiceName($0) == currentBase }) {
+                persona.voice = mappedCurrent
+                usedDisplayVoices.insert(mappedCurrent)
+                continue
+            }
+            
+            if index < Self.preferredPersonaVoices.count {
+                let preferredBase = Self.preferredPersonaVoices[index]
+                if let preferred = voices.first(where: {
+                    SpeechToWav.cleanVoiceName($0) == preferredBase && !usedDisplayVoices.contains($0)
+                }) {
+                    persona.voice = preferred
+                    usedDisplayVoices.insert(preferred)
+                    continue
+                }
+            }
+            
+            if let fallback = voices.first(where: { !usedDisplayVoices.contains($0) }) ?? voices.first {
+                persona.voice = fallback
+                usedDisplayVoices.insert(fallback)
             }
         }
     }
@@ -190,7 +240,7 @@ class ConversationController: ObservableObject {
     
     private func speakText(_ text: String, voice: String, rate: Float, pitchMultiplier: Float, adapter: BlendShapeAdapter) async {
         do {
-            let wavURL = try await SpeechToWav.synthesizeSpeech(text: text, voice: voice, rate: rate, pitchMultiplier: pitchMultiplier)
+            let wavURL = try await SpeechToWav.synthesizeSpeech(text: text, voice: voice, rate: rate, pitchMultiplier: pitchMultiplier, ttsHost: ttsHost)
             
             var duration: Float = 0
             if let audioFile = try? AVAudioFile(forReading: wavURL) {
@@ -332,7 +382,7 @@ class ConversationController: ObservableObject {
                     let pitch = await MainActor.run { personas[i].pitchMultiplier }
                     group.addTask {
                         do {
-                            let url = try await SpeechToWav.synthesizeSpeech(text: lyrics, voice: voice, rate: rate, pitchMultiplier: pitch)
+                            let url = try await SpeechToWav.synthesizeSpeech(text: lyrics, voice: voice, rate: rate, pitchMultiplier: pitch, ttsHost: self.ttsHost)
                             var dur: Float = 0
                             if let af = try? AVAudioFile(forReading: url) {
                                 dur = Float(af.length) / Float(af.processingFormat.sampleRate)
@@ -427,6 +477,9 @@ class ConversationController: ObservableObject {
     @Published var isShowingCamera = false
     @Published var isListeningMic = false
     @Published var lastSnapshotDescription: String?
+    @Published var lastSnapshotImage: NSImage?
+    @Published var lastHeardHostText: String?
+    @Published var lastListenStatus: String?
     
     func showCamera(camHost: String, visionModel: String, participantCount: Int) {
         guard !isShowingCamera else { return }
@@ -448,6 +501,7 @@ class ConversationController: ObservableObject {
                     print("❌ Failed to parse snapshot response")
                     return
                 }
+                let snapshotImage = Self.decodeSnapshotImage(from: imageBase64)
                 
                 print("📷 Got snapshot, sending to vision model...")
                 
@@ -467,11 +521,13 @@ class ConversationController: ObservableObject {
                 
                 await MainActor.run {
                     lastSnapshotDescription = trimmed
+                    if let snapshotImage {
+                        lastSnapshotImage = snapshotImage
+                    }
                 }
                 
                 // 3. Inject into conversation as a host action
                 let hostMessage = "Host shows something on camera: \(trimmed)"
-                let count = min(participantCount, personas.count)
                 
                 interjectionLock.lock()
                 pendingInterjections.append(hostMessage)
@@ -486,26 +542,44 @@ class ConversationController: ObservableObject {
             }
         }
     }
+
+    private static func decodeSnapshotImage(from encoded: String) -> NSImage? {
+        let payload: String
+        if let comma = encoded.firstIndex(of: ","), encoded[..<comma].contains("base64") {
+            payload = String(encoded[encoded.index(after: comma)...])
+        } else {
+            payload = encoded
+        }
+        guard let data = Data(base64Encoded: payload, options: [.ignoreUnknownCharacters]) else {
+            return nil
+        }
+        return NSImage(data: data)
+    }
     
     func listenToHost(camHost: String, participantCount: Int, seconds: Int = 5) {
         guard !isListeningMic else { return }
+        let clampedSeconds = max(1, min(20, seconds))
         isListeningMic = true
+        lastListenStatus = "Listening for \(clampedSeconds)s..."
         
         Task {
             defer { Task { @MainActor in self.isListeningMic = false } }
             
-            guard let listenURL = URL(string: "http://\(camHost):7861/listen?seconds=\(seconds)") else { return }
+            guard let listenURL = URL(string: "http://\(camHost):7861/listen?seconds=\(clampedSeconds)") else {
+                await MainActor.run {
+                    self.lastListenStatus = "Invalid listen URL"
+                }
+                return
+            }
             
             do {
-                var request = URLRequest(url: listenURL)
-                request.httpMethod = "POST"
-                request.timeoutInterval = TimeInterval(seconds + 15)
+                print("🎤 Listening for \(clampedSeconds)s...")
+                let data = try await requestListenData(url: listenURL, timeout: TimeInterval(clampedSeconds + 15))
                 
-                print("🎤 Listening for \(seconds)s...")
-                let (data, _) = try await URLSession.shared.data(for: request)
-                
-                guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let text = json["text"] as? String, !text.isEmpty else {
+                guard let text = Self.extractTranscribedText(from: data), !text.isEmpty else {
+                    await MainActor.run {
+                        self.lastListenStatus = "No speech detected"
+                    }
                     print("❌ No speech detected or failed to parse")
                     return
                 }
@@ -514,13 +588,151 @@ class ConversationController: ObservableObject {
                 print("🎤 Heard: \(trimmed)")
                 
                 await MainActor.run {
+                    self.lastHeardHostText = trimmed
+                    self.lastListenStatus = "Captured speech"
                     self.injectHostMessage(trimmed, participantCount: participantCount)
                 }
                 
-            } catch {
-                print("❌ Listen error: \(error)")
+            } catch let remoteError {
+                print("❌ Remote listen error: \(remoteError)")
+                
+                do {
+                    await MainActor.run {
+                        self.lastListenStatus = "Remote mic unavailable, trying local mic..."
+                    }
+                    
+                    let localText = try await localSpeechRecognizer.transcribe(seconds: TimeInterval(clampedSeconds))
+                    let trimmed = localText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    
+                    await MainActor.run {
+                        self.lastHeardHostText = trimmed
+                        self.lastListenStatus = "Captured speech (local mic)"
+                        self.injectHostMessage(trimmed, participantCount: participantCount)
+                    }
+                } catch let localError {
+                    await MainActor.run {
+                        self.lastListenStatus = "Listen failed: \(Self.friendlyListenError(remoteError: remoteError, localError: localError))"
+                    }
+                    print("❌ Local listen fallback error: \(localError)")
+                }
             }
         }
+    }
+
+    private static func friendlyListenError(remoteError: Error, localError: Error) -> String {
+        let remoteText = remoteError.localizedDescription
+        let localText = localError.localizedDescription
+        
+        if localText.contains("permission") || localText.contains("Permission") {
+            return "microphone or speech permission is not granted."
+        }
+        if localText.contains("timed out") || localText.contains("No speech was detected") {
+            return localText
+        }
+        
+        if remoteText.contains("HTTP 500") {
+            return "cam-server returned HTTP 500 (remote microphone/service issue)."
+        }
+        if remoteText.contains("HTTP 405") {
+            return "cam-server listen endpoint rejected the request method (HTTP 405)."
+        }
+        
+        return localText
+    }
+
+    private func requestListenData(url: URL, timeout: TimeInterval) async throws -> Data {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let host = components.host,
+              let scheme = components.scheme else {
+            throw NSError(
+                domain: "ConversationController",
+                code: -10,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid listen URL"]
+            )
+        }
+        
+        let port = components.port ?? 7861
+        let seconds = components.queryItems?.first(where: { $0.name == "seconds" })?.value ?? "5"
+        
+        struct Candidate {
+            let method: String
+            let path: String
+            let queryItems: [URLQueryItem]
+            let jsonBody: [String: Any]?
+        }
+        
+        let candidates: [Candidate] = [
+            Candidate(method: "POST", path: "/listen", queryItems: [URLQueryItem(name: "seconds", value: seconds)], jsonBody: nil),
+            Candidate(method: "POST", path: "/listen", queryItems: [], jsonBody: ["seconds": Int(seconds) ?? 5]),
+            Candidate(method: "GET", path: "/listen", queryItems: [URLQueryItem(name: "seconds", value: seconds)], jsonBody: nil),
+            Candidate(method: "GET", path: "/listen", queryItems: [URLQueryItem(name: "duration", value: seconds)], jsonBody: nil),
+            Candidate(method: "POST", path: "/transcribe", queryItems: [URLQueryItem(name: "seconds", value: seconds)], jsonBody: nil),
+            Candidate(method: "POST", path: "/transcribe", queryItems: [], jsonBody: ["seconds": Int(seconds) ?? 5]),
+            Candidate(method: "GET", path: "/transcribe", queryItems: [URLQueryItem(name: "seconds", value: seconds)], jsonBody: nil),
+            Candidate(method: "POST", path: "/listen", queryItems: [], jsonBody: nil),
+            Candidate(method: "GET", path: "/listen", queryItems: [], jsonBody: nil),
+        ]
+        
+        var failures: [String] = []
+        
+        for candidate in candidates {
+            var reqComps = URLComponents()
+            reqComps.scheme = scheme
+            reqComps.host = host
+            reqComps.port = port
+            reqComps.path = candidate.path
+            reqComps.queryItems = candidate.queryItems.isEmpty ? nil : candidate.queryItems
+            
+            guard let candidateURL = reqComps.url else { continue }
+            
+            var request = URLRequest(url: candidateURL)
+            request.httpMethod = candidate.method
+            request.timeoutInterval = timeout
+            if let jsonBody = candidate.jsonBody {
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.httpBody = try? JSONSerialization.data(withJSONObject: jsonBody)
+            }
+            
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                    print("🎤 Listen endpoint matched: \(candidate.method) \(candidateURL.path)\(candidateURL.query.map { "?\($0)" } ?? "")")
+                    return data
+                }
+                
+                if let http = response as? HTTPURLResponse {
+                    failures.append("\(candidate.method) \(candidateURL.path) -> HTTP \(http.statusCode)")
+                } else {
+                    failures.append("\(candidate.method) \(candidateURL.path) -> invalid response")
+                }
+            } catch {
+                failures.append("\(candidate.method) \(candidateURL.path) -> \(error.localizedDescription)")
+            }
+        }
+        
+        let message = failures.isEmpty ? "No compatible listen endpoint found" : failures.joined(separator: " | ")
+        throw NSError(
+            domain: "ConversationController",
+            code: -11,
+            userInfo: [NSLocalizedDescriptionKey: message]
+        )
+    }
+
+    private static func extractTranscribedText(from data: Data) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            let plain = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (plain?.isEmpty == false) ? plain : nil
+        }
+        if let text = json["text"] as? String, !text.isEmpty { return text }
+        if let transcript = json["transcript"] as? String, !transcript.isEmpty { return transcript }
+        if let result = json["result"] as? String, !result.isEmpty { return result }
+        if let message = json["message"] as? String, !message.isEmpty { return message }
+        if let segments = json["segments"] as? [[String: Any]] {
+            let merged = segments.compactMap { $0["text"] as? String }.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !merged.isEmpty { return merged }
+        }
+        return nil
     }
     
     // MARK: - Randomize Persona
